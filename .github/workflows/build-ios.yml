@@ -10,17 +10,37 @@ jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 20
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Restore project structure
+        run: |
+          mkdir -p Verdant.xcodeproj
+          mkdir -p Verdant/Assets.xcassets/AppIcon.appiconset
+
+          cp project.pbxproj Verdant.xcodeproj/
+          cp App.swift Verdant/
+          cp Contents.json Verdant/Assets.xcassets/
+          cp "Contents (1).json" Verdant/Assets.xcassets/AppIcon.appiconset/Contents.json
+          cp AppIcon.png Verdant/Assets.xcassets/AppIcon.appiconset/
+
+          xcodebuild -list -project Verdant.xcodeproj
+
       - name: Compile for iPhone
         run: |
-          xcodebuild -project Verdant.xcodeproj -target Verdant \
-            -configuration Release -sdk iphoneos \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" CONFIGURATION_BUILD_DIR="$PWD/build" build
+          xcodebuild -project Verdant.xcodeproj \
+            -target Verdant \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build
 
       - name: Package IPA
         run: |
