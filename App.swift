@@ -20,6 +20,8 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var web: WKWebView!
     private let home = URL(string: "https://jglis.github.io/verdant-app/")!
     private var scanner: DataScannerViewController?
+    private var inlineToken: Int?
+    private var inlineScanner: DataScannerViewController?
     private lazy var databaseSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
@@ -73,15 +75,19 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
         c.userContentController.add(self, name: "verdantBackup")
         c.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "verdantDatabase")
         c.userContentController.addUserScript(WKUserScript(source: Self.databaseBridge, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        c.userContentController.addUserScript(WKUserScript(source: "window.verdantInlineCamera = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         web = WKWebView(frame: .zero, configuration: c)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.translatesAutoresizingMaskIntoConstraints = false
         web.isOpaque = false
-        web.backgroundColor = view.backgroundColor
+        web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
+        web.underPageBackgroundColor = .clear
         web.scrollView.contentInsetAdjustmentBehavior = .never
         view.addSubview(web)
         NSLayoutConstraint.activate([web.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor), web.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor), web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor)])
+        NotificationCenter.default.addObserver(self, selector: #selector(cameraBackgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
         loadFreshHome()
     }
     private func loadFreshHome() {
@@ -104,7 +110,7 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         if (error as NSError).code == NSURLErrorCancelled { return }
-        let a = UIAlertController(title: "Could not open Verdant", message: "Check your internet connection and confirm V3 is deployed on GitHub Pages.", preferredStyle: .alert)
+        let a = UIAlertController(title: "Could not open Verdant", message: "Check your internet connection and confirm Verdant is deployed on GitHub Pages.", preferredStyle: .alert)
         a.addAction(UIAlertAction(title: "Retry", style: .default) { [weak self] _ in if let self { self.loadFreshHome() } })
         a.addAction(UIAlertAction(title: "Close", style: .cancel))
         if presentedViewController == nil { present(a, animated: true) }
@@ -120,7 +126,11 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, allowed(web.url), message.frameInfo.securityOrigin.host == home.host else { return }
-        if message.name == "verdantScan" { requestScanner() }
+        if message.name == "verdantScan", let command = message.body as? String {
+            if command == "scan" { stopInlineScanner(); requestScanner() }
+            else if command.hasPrefix("inline-start:"), let token = Int(command.dropFirst(13)) { requestInlineScanner(token: token) }
+            else if command.hasPrefix("inline-stop:"), let token = Int(command.dropFirst(12)), inlineToken == token { stopInlineScanner() }
+        }
         if message.name == "verdantBackup", let text = message.body as? String { shareBackup(text) }
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
@@ -134,7 +144,7 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue("Verdant/6.1 (https://github.com/jglis/verdant-app)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Verdant/6.5 (https://github.com/jglis/verdant-app)", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         databaseSession.dataTask(with: request) { data, response, error in
             var result: [String: Any]
@@ -173,6 +183,55 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let a = UIAlertController(title: "Verdant", message: message, preferredStyle: .alert)
         a.addAction(UIAlertAction(title: "OK", style: .default)); present(a, animated: true)
     }
+    // Place the camera behind the transparent web view. The web UI remains interactive.
+    private func inlineEvent(_ token: Int, status: String, code: String? = nil, message: String? = nil) {
+        var payload: [String: Any] = ["id": token, "status": status]
+        if let code { payload["code"] = code }; if let message { payload["message"] = message }
+        guard allowed(web.url), let data = try? JSONSerialization.data(withJSONObject: payload), let json = String(data: data, encoding: .utf8) else { return }
+        web.evaluateJavaScript("window.verdantInlineCameraEvent?.(\(json))", completionHandler: nil)
+    }
+    private func requestInlineScanner(token: Int) {
+        stopInlineScanner()
+        guard scanner == nil, presentedViewController == nil, DataScannerViewController.isSupported else {
+            inlineEvent(token, status: "error", message: "Camera unavailable. Use Search to enter a barcode."); return
+        }
+        inlineToken = token
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: showInlineScanner(token: token)
+        case .notDetermined: AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self, self.inlineToken == token else { return }
+                if granted { self.showInlineScanner(token: token) }
+                else { self.stopInlineScanner(); self.inlineEvent(token, status: "error", message: "Camera access denied. Enable camera in iPhone Settings.") }
+            }
+        }
+        default: stopInlineScanner(); inlineEvent(token, status: "error", message: "Enable camera access in iPhone Settings.")
+        }
+    }
+    private func showInlineScanner(token: Int) {
+        guard inlineToken == token else { return }
+        guard DataScannerViewController.isAvailable else { stopInlineScanner(); inlineEvent(token, status: "error", message: "Camera unavailable. Enter a barcode in Search."); return }
+        let s = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.ean8, .ean13, .upce, .itf14])], qualityLevel: .balanced, recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: true, isGuidanceEnabled: false, isHighlightingEnabled: false)
+        s.delegate = self; inlineScanner = s
+        addChild(s)
+        s.view.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(s.view, belowSubview: web)
+        NSLayoutConstraint.activate([s.view.topAnchor.constraint(equalTo: web.topAnchor), s.view.bottomAnchor.constraint(equalTo: web.bottomAnchor), s.view.leadingAnchor.constraint(equalTo: web.leadingAnchor), s.view.trailingAnchor.constraint(equalTo: web.trailingAnchor)])
+        s.didMove(toParent: self)
+        view.layoutIfNeeded()
+        do { try s.startScanning(); inlineEvent(token, status: "ready") }
+        catch { stopInlineScanner(); inlineEvent(token, status: "error", message: "Could not start camera. Use Search or try again.") }
+    }
+    private func stopInlineScanner() {
+        inlineToken = nil
+        guard let s = inlineScanner else { return }
+        inlineScanner = nil; s.stopScanning(); s.delegate = nil
+        s.willMove(toParent: nil); s.view.removeFromSuperview(); s.removeFromParent()
+    }
+    @objc private func cameraBackgrounded() {
+        if let token = inlineToken { stopInlineScanner(); inlineEvent(token, status: "stopped") }
+    }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { stopInlineScanner() }
     private func requestScanner() {
         guard scanner == nil, presentedViewController == nil else { return }
         guard DataScannerViewController.isSupported else { notify("Native scanning is not supported on this device. Enter the barcode manually."); return }
@@ -203,9 +262,16 @@ final class VerdantController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
     func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
-        for item in addedItems { if case .barcode(let b) = item, let code = b.payloadStringValue, code.range(of: "^[0-9]{8,14}$", options: .regularExpression) != nil { finishScanner(code: code); return } }
+        for item in addedItems {
+            guard case .barcode(let b) = item, let code = b.payloadStringValue, code.range(of: "^[0-9]{8,14}$", options: .regularExpression) != nil else { continue }
+            if dataScanner === inlineScanner, let token = inlineToken { stopInlineScanner(); inlineEvent(token, status: "found", code: code); return }
+            if dataScanner === scanner { finishScanner(code: code); return }
+        }
     }
-    func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) { finishScanner(code: nil) }
+    func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+        if dataScanner === inlineScanner, let token = inlineToken { stopInlineScanner(); inlineEvent(token, status: "error", message: "Camera interrupted. Tap Scan to try again.") }
+        else if dataScanner === scanner { finishScanner(code: nil) }
+    }
 }
 
 // Only the read-only database endpoints can be accessed by the JavaScript bridge.
